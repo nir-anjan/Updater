@@ -1,137 +1,134 @@
-# Daily Git Activity Reporter
+# Git Activity Reporter
 
-Sends a daily summary of your GitHub commits (grouped by branch) to Slack and/or email at 7 PM.
+Fetches your daily GitHub activity (commits across all branches + pull requests) for one or more repositories, generates a client-friendly summary using Gemini AI, and sends it to you via Slack — formatted as bullet points with the raw technical report attached as a file.
+
+Runs on demand or automatically every day at midnight via Render's cron job service.
 
 ---
 
-## Quick Start
+## What it does
 
-### 1. Install dependencies
+1. Fetches all commits you made yesterday and today across **every branch** in each configured repo (deduplicates commits that appear on multiple branches)
+2. Fetches all pull requests you opened or merged in that window
+3. Generates a plain-English client update using **Gemini 2.5 Flash** — bullet points grouped by day, no jargon
+4. Saves a combined report to `reports/` as a `.txt` file
+5. Sends you a **Slack DM** with:
+   - A formatted Block Kit message (the client-friendly summary)
+   - The full technical report attached as a `.txt` file
+
+---
+
+## Requirements
+
+- Python 3.12+
+- A GitHub Personal Access Token with `repo` read scope
+- A Google Gemini API key
+- A Slack app installed to your workspace with a bot token
+
+---
+
+## Setup
+
+### 1. Clone and install
 
 ```bash
-python -m venv .venv
+git clone <your-repo-url>
+cd git-activity-reporter
+
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 2. Configure
+### 2. Configure environment
 
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env` with your values (see [Configuration](#configuration) below).
+Edit `.env` with your values:
 
-### 3. Test immediately
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `GITHUB_PAT` | ✅ | GitHub Personal Access Token (`repo` read scope) |
+| `GITHUB_REPOS` | ✅ | Comma-separated repos in `owner/repo` format, e.g. `org/repo1,org/repo2` |
+| `GITHUB_USERNAME` | ✅ | Your GitHub username (commits/PRs are filtered to this user) |
+| `GEMINI_API_KEY` | ✅ | Google Gemini API key |
+| `SLACK_BOT_TOKEN` | ✅ | Slack bot token (`xoxb-...`) |
+| `SLACK_USER_ID` | ✅ | Your Slack user ID (the DM target) |
+| `REPORT_TIMEZONE` | | Timezone for timestamps and scheduling. Default: `Asia/Kolkata` |
 
-```bash
-python main.py --run-now
-```
-
-This runs the report right now (for today's commits so far) without waiting for 7 PM.
-
-### 4. Start the scheduler
+### 3. Run
 
 ```bash
 python main.py
 ```
 
-The process will log the next scheduled run time and fire daily at `REPORT_HOUR:REPORT_MINUTE` in `REPORT_TIMEZONE`.
+The report prints to the terminal, saves to `reports/`, and is sent to your Slack DM.
 
 ---
 
-## Configuration
+## GitHub PAT
 
-All settings are loaded from environment variables or a `.env` file.
-
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `GITHUB_PAT` | ✅ | — | GitHub Personal Access Token (`repo` read scope) |
-| `GITHUB_REPO` | ✅ | — | Repository in `owner/repo` format |
-| `GITHUB_USERNAME` | ✅ | — | GitHub username whose commits to track |
-| `REPORT_HOUR` | | `19` | Hour to send report (24h clock) |
-| `REPORT_MINUTE` | | `0` | Minute to send report |
-| `REPORT_TIMEZONE` | | `Asia/Kolkata` | [TZ database name](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) |
-| `SLACK_WEBHOOK_URL` | ⚠️ | — | Slack Incoming Webhook URL |
-| `SLACK_BOT_TOKEN` | ⚠️ | — | Slack bot token (alternative to webhook) |
-| `SLACK_CHANNEL` | ⚠️ | — | Slack channel (required with bot token) |
-| `SMTP_HOST` | ⚠️ | — | SMTP server hostname |
-| `SMTP_PORT` | | `587` | SMTP port (TLS) |
-| `SMTP_USERNAME` | ⚠️ | — | SMTP login username |
-| `SMTP_PASSWORD` | ⚠️ | — | SMTP password / app password |
-| `EMAIL_FROM` | ⚠️ | — | Sender address |
-| `EMAIL_TO` | ⚠️ | — | Recipient(s), comma-separated |
-
-⚠️ At least one complete notifier must be configured (Slack webhook **or** bot token+channel, **and/or** all SMTP+email fields).
-
-### GitHub PAT
-
-Create a token at <https://github.com/settings/tokens> with **Contents: Read** scope (classic token) or `contents:read` (fine-grained).
-
-### Slack Setup
-
-**Option A — Incoming Webhook (simplest):**
-1. Go to <https://api.slack.com/apps> → Create App → Incoming Webhooks
-2. Copy the webhook URL into `SLACK_WEBHOOK_URL`
-
-**Option B — Bot Token:**
-1. Create a Slack app with `chat:write` scope
-2. Install to workspace, copy the `xoxb-...` token into `SLACK_BOT_TOKEN`
-3. Set `SLACK_CHANNEL` to the channel name or ID
-
-### Gmail App Password
-
-If using Gmail, generate an App Password at <https://myaccount.google.com/apppasswords> (requires 2FA enabled).
+1. Go to <https://github.com/settings/tokens> → Generate new token (classic)
+2. Select the **`repo`** scope
+3. Copy the token into `GITHUB_PAT`
 
 ---
 
-## Docker
+## Slack Setup
+
+1. Go to <https://api.slack.com/apps> → **Create New App** → From scratch
+2. Name it (e.g. "Git Reporter"), select your workspace
+3. Go to **OAuth & Permissions** → **Bot Token Scopes**, add:
+   - `chat:write`
+   - `im:write`
+   - `files:write`
+4. Click **Install to Workspace** → copy the **Bot User OAuth Token** into `SLACK_BOT_TOKEN`
+5. To find your Slack user ID: click your name in Slack → **Profile** → ··· → **Copy member ID**
+
+---
+
+## Deploying to Render (runs automatically at midnight)
+
+The repo includes a `render.yaml` that configures this as a Render Cron Job — no server management needed.
+
+1. Push this repo to GitHub (`.env` is gitignored — never committed)
+2. Go to [render.com](https://render.com) → **New** → **Cron Job** → connect your GitHub repo
+3. Render detects `render.yaml` automatically
+4. In the Render dashboard, add each environment variable manually under **Environment**
+5. Click **Save** — it will run every day at **midnight IST** (18:30 UTC)
+
+To test immediately without waiting for midnight: Render dashboard → your cron job → **Trigger Run**.
+
+---
+
+## Project structure
+
+```
+├── main.py              # Entry point — orchestrates the full flow
+├── config.py            # Pydantic settings loaded from .env
+├── summarizer.py        # Gemini AI client update generator
+├── github/
+│   └── client.py        # GitHub REST API: branches, commits, PRs
+├── report/
+│   └── generator.py     # Formats raw data as plain-text report
+├── notifiers/
+│   └── slack.py         # Slack DM sender (Block Kit + file upload)
+├── reports/             # Generated report files (gitignored)
+├── render.yaml          # Render cron job config
+├── Dockerfile           # Docker image definition
+├── docker-compose.yml   # Local Docker setup
+└── .env.example         # Environment variable template
+```
+
+---
+
+## Running with Docker locally
 
 ```bash
 cp .env.example .env
-# edit .env
+# fill in .env
 
-docker compose up -d
-docker compose logs -f
+docker compose up
 ```
-
-The container restarts automatically unless explicitly stopped.
-
----
-
-## Report Format
-
-```
-Daily Git Activity Report — June 10, 2026
-
-Total Commits: 12
-Active Branches: 3
-
-Branch: dev (7 commits)
-
-  * a59f218 — Add promo management API with bulk CSV upload  [09:12 AM]
-    https://github.com/owner/repo/commit/a59f218...
-  * b7d2c11 — Fix simulation week calculation  [11:45 AM]
-    ...
-
-Branch: feature/promo-upload (3 commits)
-  ...
-
-Summary:
-  * 12 commits across 3 branches
-  * Most active branch: dev
-  * First commit: 09:12 AM
-  * Last commit: 06:43 PM
-```
-
----
-
-## How It Works
-
-1. At the scheduled time, the service fetches all branches in the configured repo.
-2. For each branch, it queries the GitHub API for commits by `GITHUB_USERNAME` between midnight and now.
-3. Cross-branch duplicates are deduplicated — each commit SHA appears under exactly one branch.
-4. The report is formatted and delivered to all configured notifiers.
-5. If no commits are found, a brief "no activity" message is sent instead.
-
-Rate limits and pagination are handled automatically; the service sleeps when the GitHub API rate limit is nearly exhausted.
