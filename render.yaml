@@ -1,0 +1,21 @@
+services:
+  - type: cron
+    name: git-activity-reporter
+    runtime: docker
+    schedule: "30 18 * * *"   # midnight IST (Asia/Kolkata) = 18:30 UTC
+    dockerCommand: python main.py
+    envVars:
+      - key: GITHUB_PAT
+        sync: false
+      - key: GITHUB_REPOS
+        sync: false
+      - key: GITHUB_USERNAME
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SLACK_BOT_TOKEN
+        sync: false
+      - key: SLACK_USER_ID
+        sync: false
+      - key: REPORT_TIMEZONE
+        value: Asia/Kolkata
