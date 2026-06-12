@@ -159,6 +159,8 @@ class GitHubClient:
                     continue
                 if item.get("user", {}).get("login", "").lower() != username.lower():
                     continue
+                if item.get("base", {}).get("ref") == "dev":
+                    continue
                 merged_at = item.get("merged_at")
                 pr_state = "merged" if merged_at else item["state"]
                 prs.append({
@@ -202,6 +204,8 @@ class GitHubClient:
         result: dict[str, list[dict]] = {}
 
         for branch in branches:
+            if branch == "dev":
+                continue
             logger.debug("Scanning branch: %s", branch)
             commits = self.get_commits_for_branch(
                 owner, repo, branch, username, since_iso, until_iso

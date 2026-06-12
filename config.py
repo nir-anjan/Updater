@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     gemini_api_key: str
     slack_bot_token: str | None = None
     slack_user_id: str | None = None
+    slack_signing_secret: str | None = None
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
