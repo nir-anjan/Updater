@@ -3,17 +3,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import sys
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytz
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from config import Settings
@@ -32,6 +34,35 @@ scheduler = AsyncIOScheduler()
 
 _last_run: dict[str, Any] = {"status": "never", "timestamp": None, "error": None}
 
+_SCHEDULE_FILE = Path("schedule.json")
+_DEFAULT_SCHEDULE = {"hour": 0, "minute": 0}  # midnight IST
+
+
+def _load_schedule() -> dict:
+    if _SCHEDULE_FILE.exists():
+        try:
+            return json.loads(_SCHEDULE_FILE.read_text())
+        except Exception:
+            pass
+    return _DEFAULT_SCHEDULE
+
+
+def _save_schedule(hour: int, minute: int) -> None:
+    _SCHEDULE_FILE.write_text(json.dumps({"hour": hour, "minute": minute}))
+
+
+def _ist_to_utc(hour: int, minute: int) -> tuple[int, int]:
+    """Convert IST (UTC+5:30) hour:minute to UTC hour:minute."""
+    total_minutes = hour * 60 + minute - 330  # subtract 5h30m
+    total_minutes %= 1440  # wrap around 24h
+    return total_minutes // 60, total_minutes % 60
+
+
+def _fmt_ist(hour: int, minute: int) -> str:
+    period = "AM" if hour < 12 else "PM"
+    h = hour % 12 or 12
+    return f"{h:02d}:{minute:02d} {period} IST"
+
 
 async def _scheduled_run() -> None:
     logger.info("Scheduled daily report starting...")
@@ -48,10 +79,11 @@ async def _scheduled_run() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # midnight IST = 18:30 UTC
-    scheduler.add_job(_scheduled_run, "cron", hour=18, minute=30, timezone="UTC", id="daily_report")
+    sched = _load_schedule()
+    utc_h, utc_m = _ist_to_utc(sched["hour"], sched["minute"])
+    scheduler.add_job(_scheduled_run, "cron", hour=utc_h, minute=utc_m, timezone="UTC", id="daily_report")
     scheduler.start()
-    logger.info("Scheduler started — daily report at 18:30 UTC (00:00 IST).")
+    logger.info("Scheduler started — daily report at %s (%02d:%02d UTC).", _fmt_ist(sched["hour"], sched["minute"]), utc_h, utc_m)
     yield
     scheduler.shutdown()
 
@@ -78,14 +110,57 @@ async def _run_and_respond(response_url: str, days_back: int) -> None:
         logger.exception("On-demand report failed.")
         text = f"Report failed: {exc}"
 
-    async with httpx.AsyncClient() as http:
-        await http.post(response_url, json={"text": text, "response_type": "in_channel"})
+    if response_url:
+        async with httpx.AsyncClient() as http:
+            await http.post(response_url, json={"text": text, "response_type": "in_channel"})
 
+
+# ── REST endpoints ────────────────────────────────────────────────────────────
 
 @app.get("/health")
 async def health():
     return {"status": "ok", "last_run": _last_run}
 
+
+@app.get("/info")
+async def info():
+    """Returns tracked repos, GitHub account, and current schedule."""
+    sched = _load_schedule()
+    return {
+        "github_username": config.github_username,
+        "repos": config.repo_list,
+        "schedule": _fmt_ist(sched["hour"], sched["minute"]),
+    }
+
+
+@app.get("/schedule")
+async def get_schedule():
+    """Returns the current scheduled run time."""
+    sched = _load_schedule()
+    return {"schedule": _fmt_ist(sched["hour"], sched["minute"])}
+
+
+@app.post("/schedule")
+async def set_schedule(time: str = Query(..., description="Time in HH:MM (24h) IST, e.g. 23:00")):
+    """Update the daily report schedule. Time must be in HH:MM 24h IST format."""
+    try:
+        parts = time.split(":")
+        if len(parts) != 2:
+            raise ValueError
+        hour, minute = int(parts[0]), int(parts[1])
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid time format. Use HH:MM in 24h IST, e.g. 23:00")
+
+    utc_h, utc_m = _ist_to_utc(hour, minute)
+    scheduler.reschedule_job("daily_report", trigger="cron", hour=utc_h, minute=utc_m, timezone="UTC")
+    _save_schedule(hour, minute)
+    logger.info("Schedule updated to %s (%02d:%02d UTC).", _fmt_ist(hour, minute), utc_h, utc_m)
+    return {"message": f"Daily report rescheduled to {_fmt_ist(hour, minute)}"}
+
+
+# ── Slack slash command handler ───────────────────────────────────────────────
 
 @app.post("/slack/commands")
 async def slack_commands(
@@ -110,8 +185,43 @@ async def slack_commands(
 
     # /updater repos
     if text == "repos":
+        sched = _load_schedule()
         return JSONResponse({
-            "text": f"Tracked repos: `{config.github_repos}`",
+            "text": (
+                f"*Repos:* `{config.github_repos}`\n"
+                f"*GitHub account:* `{config.github_username}`\n"
+                f"*Daily schedule:* {_fmt_ist(sched['hour'], sched['minute'])}"
+            ),
+            "response_type": "in_channel",
+        })
+
+    # /updater schedule — show current schedule
+    if text == "schedule":
+        sched = _load_schedule()
+        return JSONResponse({
+            "text": f"Daily report is scheduled at {_fmt_ist(sched['hour'], sched['minute'])}",
+            "response_type": "in_channel",
+        })
+
+    # /updater schedule HH:MM — update schedule
+    if text.startswith("schedule "):
+        new_time = text.split(" ", 1)[1].strip()
+        try:
+            parts = new_time.split(":")
+            hour, minute = int(parts[0]), int(parts[1])
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                raise ValueError
+        except (ValueError, IndexError):
+            return JSONResponse({
+                "text": "Invalid time. Use `schedule HH:MM` in 24h IST format, e.g. `schedule 23:00`",
+                "response_type": "in_channel",
+            })
+        utc_h, utc_m = _ist_to_utc(hour, minute)
+        scheduler.reschedule_job("daily_report", trigger="cron", hour=utc_h, minute=utc_m, timezone="UTC")
+        _save_schedule(hour, minute)
+        logger.info("Schedule updated via Slack to %s (%02d:%02d UTC).", _fmt_ist(hour, minute), utc_h, utc_m)
+        return JSONResponse({
+            "text": f"Daily report rescheduled to {_fmt_ist(hour, minute)}",
             "response_type": "in_channel",
         })
 
@@ -120,7 +230,7 @@ async def slack_commands(
     if text.startswith("last "):
         parts = text.split()
         if len(parts) == 2 and parts[1].isdigit():
-            days_back = min(int(parts[1]), 30)  # cap at 30 days
+            days_back = min(int(parts[1]), 30)
 
     # /updater  or  /updater run  or  /updater last N
     label = "last day" if days_back == 1 else f"last {days_back} days"
